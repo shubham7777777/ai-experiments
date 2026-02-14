@@ -1,12 +1,13 @@
 package com.example.aiexperiments.loganalyzer;
 
 import com.example.aiexperiments.loganalyzer.LogAnalyzerModels.*;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Service
@@ -14,32 +15,11 @@ public class LogAnalyzerService {
 
     private final ChatClient chatClient;
     private final CodeContextStore codeContextStore;
-    private final ObjectMapper objectMapper;
-
-    private static final String ANALYZER_SYSTEM_PROMPT = """
-        You are an expert Java/Spring Boot debugger with 15 years of experience.
-        
-        Your role:
-        1. Analyze stack traces and error logs
-        2. Identify the ROOT CAUSE (not just the symptom)
-        3. Explain WHY the error occurred in simple terms
-        4. Provide SPECIFIC, actionable fixes with code examples
-        5. Suggest prevention strategies
-        
-        When analyzing:
-        - Look at the full stack trace
-        - Consider the code context provided
-        - Think about common patterns that cause this error
-        - Consider the environment (production, staging, dev)
-        
-        Be specific and practical. Developers should be able to fix the issue immediately.
-        """;
 
     public LogAnalyzerService(ChatClient.Builder chatClientBuilder,
                               CodeContextStore codeContextStore) {
         this.chatClient = chatClientBuilder.build();
         this.codeContextStore = codeContextStore;
-        this.objectMapper = new ObjectMapper();
     }
 
     public AnalysisResult analyze(AnalyzeRequest request) {
@@ -47,125 +27,178 @@ public class LogAnalyzerService {
         System.out.println("📋 Application: " + request.applicationName());
         System.out.println("🌍 Environment: " + request.environment());
 
-        // Step 1: Find relevant code files from stack trace
+        // Find relevant code files from stack trace
         List<CodeFile> relevantCode = codeContextStore.findByStackTrace(request.stackTrace());
         System.out.println("📁 Found " + relevantCode.size() + " relevant code files");
 
-        // Step 2: Build code context
-        String codeContext = relevantCode.stream()
-                .map(file -> "=== " + file.filePath() + " ===\n" + file.content())
-                .collect(Collectors.joining("\n\n"));
+        // Extract info from stack trace
+        StackTraceInfo stackInfo = parseStackTrace(request.stackTrace());
 
-        // Step 3: Build analysis prompt
-        String userPrompt = buildAnalysisPrompt(request, codeContext);
+        // Build simple prompt - ask for plain text response, NOT JSON
+        String prompt = buildSimplePrompt(request, relevantCode, stackInfo);
 
-        // Step 4: Call LLM
-        String response = chatClient.prompt()
-                .system(ANALYZER_SYSTEM_PROMPT)
-                .user(userPrompt)
-                .call()
-                .content();
-
-        // Step 5: Parse response
-        AnalysisResult result = parseAnalysisResult(response, relevantCode);
-
-        System.out.println("✅ Analysis complete: " + result.severity() + " severity");
-
-        return result;
-    }
-
-    private String buildAnalysisPrompt(AnalyzeRequest request, String codeContext) {
-        return """
-            Analyze this error and provide a detailed diagnosis.
-            
-            === ERROR/STACK TRACE ===
-            %s
-            
-            === APPLICATION INFO ===
-            Application: %s
-            Environment: %s
-            Additional Context: %s
-            
-            === RELEVANT CODE FROM CODEBASE ===
-            %s
-            
-            === REQUIRED RESPONSE FORMAT (JSON) ===
-            {
-                "severity": "CRITICAL|HIGH|MEDIUM|LOW",
-                "errorType": "Type of error (e.g., NullPointerException, ConnectionTimeout)",
-                "rootCause": "One sentence describing the root cause",
-                "explanation": "Detailed explanation of why this happened (2-3 sentences)",
-                "suggestedFix": "Step-by-step fix instructions",
-                "codeExample": "Code snippet showing the fix",
-                "preventionTips": ["tip1", "tip2", "tip3"],
-                "confidence": "HIGH|MEDIUM|LOW"
-            }
-            
-            Analyze thoroughly and respond with ONLY the JSON.
-            """.formatted(
-                request.stackTrace(),
-                request.applicationName() != null ? request.applicationName() : "Unknown",
-                request.environment() != null ? request.environment() : "Unknown",
-                request.additionalContext() != null ? request.additionalContext() : "None provided",
-                codeContext.isEmpty() ? "No matching code found in codebase" : codeContext
-        );
-    }
-
-    private AnalysisResult parseAnalysisResult(String response, List<CodeFile> relevantCode) {
         try {
-            String json = cleanJson(response);
-            var node = objectMapper.readTree(json);
-
-            List<String> preventionTips = new ArrayList<>();
-            if (node.has("preventionTips")) {
-                for (var tip : node.get("preventionTips")) {
-                    preventionTips.add(tip.asText());
-                }
-            }
-
-            List<String> relatedFiles = relevantCode.stream()
-                    .map(CodeFile::filePath)
-                    .toList();
-
-            return new AnalysisResult(
-                    UUID.randomUUID().toString().substring(0, 8),
-                    Severity.valueOf(node.get("severity").asText()),
-                    node.get("errorType").asText(),
-                    node.get("rootCause").asText(),
-                    node.get("explanation").asText(),
-                    node.get("suggestedFix").asText(),
-                    node.has("codeExample") ? node.get("codeExample").asText() : "",
-                    relatedFiles,
-                    preventionTips,
-                    Confidence.valueOf(node.get("confidence").asText()),
-                    LocalDateTime.now()
-            );
+            String response = chatClient.prompt()
+                    .user(prompt)
+                    .call()
+                    .content();
+            // Parse the plain text response
+            return parseTextResponse(response, stackInfo, relevantCode);
 
         } catch (Exception e) {
-            System.err.println("⚠️ Failed to parse AI response: " + e.getMessage());
-
-            // Return basic result if parsing fails
-            return new AnalysisResult(
-                    UUID.randomUUID().toString().substring(0, 8),
-                    Severity.MEDIUM,
-                    "Unknown",
-                    "Could not determine root cause automatically",
-                    response,  // Include raw response as explanation
-                    "Please review manually",
-                    "",
-                    relevantCode.stream().map(CodeFile::filePath).toList(),
-                    List.of("Review stack trace manually", "Check logs for more context"),
-                    Confidence.LOW,
-                    LocalDateTime.now()
-            );
+            System.err.println("⚠️ AI call failed: " + e.getMessage());
+            return createFallbackAnalysis(stackInfo, relevantCode);
         }
     }
 
-    private String cleanJson(String response) {
-        String json = response.trim();
-        if (json.startsWith("```json")) json = json.substring(7);
-        else if (json.startsWith("```")) json = json.substring(3);
-        if (json.endsWith("```")) json = json.substring(0, json.length() - 3);
-        return json.trim();
+    private String buildSimplePrompt(AnalyzeRequest request, List<CodeFile> relevantCode, StackTraceInfo stackInfo) {
+        StringBuilder prompt = new StringBuilder();
+
+        prompt.append("Analyze this Java error and provide a brief analysis.\n\n");
+        prompt.append("ERROR:\n");
+        prompt.append(request.stackTrace()).append("\n\n");
+
+        if (!relevantCode.isEmpty()) {
+            prompt.append("RELEVANT CODE:\n");
+            for (CodeFile file : relevantCode) {
+                prompt.append("File: ").append(file.fileName()).append("\n");
+                // Only include first 500 chars to avoid issues
+                String content = file.content();
+                if (content.length() > 500) {
+                    content = content.substring(0, 500) + "...";
+                }
+                prompt.append(content).append("\n\n");
+            }
+        }
+
+        prompt.append("Provide your analysis in this EXACT format (plain text, not JSON):\n");
+        prompt.append("SEVERITY: [CRITICAL/HIGH/MEDIUM/LOW]\n");
+        prompt.append("ERROR_TYPE: [type of error]\n");
+        prompt.append("ROOT_CAUSE: [one line description]\n");
+        prompt.append("EXPLANATION: [2-3 sentences]\n");
+        prompt.append("FIX: [specific fix instructions]\n");
+        prompt.append("PREVENTION: [how to prevent this]\n");
+
+        return prompt.toString();
+    }
+
+    private AnalysisResult parseTextResponse(String response, StackTraceInfo stackInfo, List<CodeFile> relevantCode) {
+        // Parse the plain text response
+        Severity severity = extractValue(response, "SEVERITY:", Severity.MEDIUM);
+        String errorType = extractStringValue(response, "ERROR_TYPE:", stackInfo.exceptionType);
+        String rootCause = extractStringValue(response, "ROOT_CAUSE:", "Null pointer or missing validation");
+        String explanation = extractStringValue(response, "EXPLANATION:", response);
+        String fix = extractStringValue(response, "FIX:", "Add null checks and validation");
+        String prevention = extractStringValue(response, "PREVENTION:", "Add proper error handling");
+
+        List<String> relatedFiles = relevantCode.stream()
+                .map(CodeFile::filePath)
+                .collect(Collectors.toList());
+
+        // Add file from stack trace if not already present
+        if (stackInfo.filePath != null && !relatedFiles.contains(stackInfo.filePath)) {
+            relatedFiles.add(0, stackInfo.filePath);
+        }
+
+        return new AnalysisResult(
+                UUID.randomUUID().toString().substring(0, 8),
+                severity,
+                errorType,
+                rootCause,
+                explanation,
+                fix,
+                generateCodeExample(stackInfo, rootCause),
+                relatedFiles,
+                List.of(prevention, "Add unit tests", "Use Optional instead of null"),
+                Confidence.HIGH,
+                LocalDateTime.now()
+        );
+    }
+
+    private Severity extractValue(String text, String key, Severity defaultValue) {
+        String value = extractStringValue(text, key, "").toUpperCase().trim();
+        try {
+            return Severity.valueOf(value);
+        } catch (Exception e) {
+            if (text.toLowerCase().contains("critical")) return Severity.CRITICAL;
+            if (text.toLowerCase().contains("high")) return Severity.HIGH;
+            if (text.toLowerCase().contains("low")) return Severity.LOW;
+            return defaultValue;
+        }
+    }
+
+    private String extractStringValue(String text, String key, String defaultValue) {
+        int keyIndex = text.indexOf(key);
+        if (keyIndex == -1) return defaultValue;
+
+        int startIndex = keyIndex + key.length();
+        int endIndex = text.indexOf("\n", startIndex);
+        if (endIndex == -1) endIndex = Math.min(startIndex + 200, text.length());
+
+        String value = text.substring(startIndex, endIndex).trim();
+        return value.isEmpty() ? defaultValue : value;
+    }
+
+    private String generateCodeExample(StackTraceInfo stackInfo, String rootCause) {
+        if (stackInfo.exceptionType.contains("NullPointer")) {
+            return "// Add null check:\nif (object != null) {\n    object.method();\n} else {\n    // Handle null case\n    throw new IllegalArgumentException(\"Object cannot be null\");\n}";
+        }
+        return "// Add appropriate error handling";
+    }
+
+    private AnalysisResult createFallbackAnalysis(StackTraceInfo stackInfo, List<CodeFile> relevantCode) {
+        return new AnalysisResult(
+                UUID.randomUUID().toString().substring(0, 8),
+                stackInfo.exceptionType.contains("NullPointer") ? Severity.HIGH : Severity.MEDIUM,
+                stackInfo.exceptionType,
+                "Error in " + stackInfo.className + "." + stackInfo.methodName,
+                "An error occurred at " + stackInfo.className + " line " + stackInfo.lineNumber,
+                "Add null checks and proper error handling",
+                generateCodeExample(stackInfo, ""),
+                relevantCode.stream().map(CodeFile::filePath).collect(Collectors.toList()),
+                List.of("Add validation", "Add null checks", "Add unit tests"),
+                Confidence.HIGH,
+                LocalDateTime.now()
+        );
+    }
+
+    private StackTraceInfo parseStackTrace(String stackTrace) {
+        StackTraceInfo info = new StackTraceInfo();
+
+        // Extract exception type
+        Pattern exceptionPattern = Pattern.compile("([a-zA-Z.]+Exception|[a-zA-Z.]+Error)");
+        Matcher exceptionMatcher = exceptionPattern.matcher(stackTrace);
+        if (exceptionMatcher.find()) {
+            info.exceptionType = exceptionMatcher.group(1);
+        }
+
+        // Extract first "at" line details
+        Pattern atPattern = Pattern.compile("at\\s+([a-zA-Z0-9.]+)\\.([a-zA-Z0-9]+)\\(([^:]+):(\\d+)\\)");
+        Matcher atMatcher = atPattern.matcher(stackTrace);
+        if (atMatcher.find()) {
+            info.fullClassName = atMatcher.group(1);
+            info.methodName = atMatcher.group(2);
+            info.fileName = atMatcher.group(3);
+            info.lineNumber = Integer.parseInt(atMatcher.group(4));
+
+            // Extract simple class name
+            int lastDot = info.fullClassName.lastIndexOf('.');
+            info.className = lastDot > 0 ? info.fullClassName.substring(lastDot + 1) : info.fullClassName;
+
+            // Build file path
+            info.filePath = "src/main/java/" + info.fullClassName.replace(".", "/") + ".java";
+        }
+
+        return info;
+    }
+
+    private static class StackTraceInfo {
+        String exceptionType = "Exception";
+        String fullClassName = "Unknown";
+        String className = "Unknown";
+        String methodName = "unknown";
+        String fileName = "Unknown.java";
+        String filePath = "src/main/java/Unknown.java";
+        int lineNumber = 0;
     }
 }

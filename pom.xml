@@ -53,6 +53,12 @@
 			<artifactId>lombok</artifactId>
 			<optional>true</optional>
 		</dependency>
+
+		<dependency>
+			<groupId>org.gitlab4j</groupId>
+			<artifactId>gitlab4j-api</artifactId>
+			<version>6.0.0-rc.5</version>
+		</dependency>
 	</dependencies>
 
 	<dependencyManagement>
