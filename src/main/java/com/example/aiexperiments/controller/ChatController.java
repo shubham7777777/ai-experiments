@@ -42,5 +42,5 @@ public class ChatController {
     }
 }
 
-record ChatRequest(String message) {}
+record ChatRequest(String question, String message) {}
 record ChatResponse(String response) {}
